@@ -122,13 +122,13 @@ public class ChannelAdapterLspContractTest {
     static class BrokenSmsAdapter implements ChannelAdapter {
         @Override
         public DeliveryResult send(Message message) {
-            if (!message.recipient().matches("^\\+\\d{10,15}$")) {
-                throw new IllegalArgumentException("phone must be E.164");
-            }
             if (twilioDegraded) {
-                return null;
+                return null;                                   // weakened postcondition
             }
-            return new DeliveryResult(false, null, null, "UNKNOWN");
+            if (!message.recipient().matches("^\\+\\d{10,15}$")) {
+                throw new IllegalArgumentException("phone must be E.164");  // strengthened precondition
+            }
+            return new DeliveryResult(false, null, null, "UNKNOWN");          // unclassified rejection
         }
 
         boolean twilioDegraded = false;
@@ -146,20 +146,26 @@ public class ChannelAdapterLspContractTest {
 
         private AdapterLspVerifier() {}
 
+        /**
+         * Probe messages span the input space every adapter must handle without
+         * special-casing the caller: valid email, valid E.164 phone, malformed
+         * address, blank recipient.
+         */
+        private static final List<Message> PROBES = List.of(
+                new Message(Channel.EMAIL, "user@example.com", "Hi", "body"),
+                new Message(Channel.SMS, "+14155550123", "Hi", "body"),
+                new Message(Channel.EMAIL, "not-an-address", "Hi", "body"),
+                new Message(Channel.PUSH, "", "Hi", "body"));
+
         /** @return every contract violation found, empty when fully compliant. */
         static List<String> violations(ChannelAdapter adapter) {
             List<String> problems = new ArrayList<>();
 
             checkProvider(adapter, problems);
-
-            Message valid = new Message(Channel.EMAIL, "user@example.com", "Hi", "body");
-            checkSendResult(adapter, valid, "valid message", problems);
-
-            Message invalidRecipient =
-                    new Message(Channel.EMAIL, "not-an-address", "Hi", "body");
-            checkInvalidInput(adapter, invalidRecipient, problems);
-
-            checkDeterminism(adapter, invalidRecipient, problems);
+            for (Message probe : PROBES) {
+                checkSendResult(adapter, probe, problems);
+            }
+            checkDecisiveness(adapter, problems);
 
             return problems;
         }
@@ -180,7 +186,8 @@ public class ChannelAdapterLspContractTest {
          * because the caller was written against the base contract only.
          */
         private static void checkSendResult(
-                ChannelAdapter adapter, Message message, String label, List<String> problems) {
+                ChannelAdapter adapter, Message message, List<String> problems) {
+            String label = "recipient '" + message.recipient() + "'";
             DeliveryResult result;
             try {
                 result = adapter.send(message);
@@ -213,46 +220,28 @@ public class ChannelAdapterLspContractTest {
         }
 
         /**
-         * Inputs the base contract deems valid must not be rejected with an
-         * exception — a subtype may not strengthen preconditions. A graceful,
-         * classified rejection is fine; blowing up is not.
+         * Rejection must be decisive: the same input classifies identically on
+         * every call, otherwise the caller's suppress-once semantics (PERMANENT
+         * → suppression list) breaks. Non-transient throws are already reported
+         * by checkSendResult, so they are not double-counted here.
          */
-        private static void checkInvalidInput(
-                ChannelAdapter adapter, Message message, List<String> problems) {
-            try {
-                DeliveryResult result = adapter.send(message);
-                if (result == null) {
-                    problems.add("invalid-recipient input: returned null");
-                }
-            } catch (TransientProviderError e) {
-                // permitted
-            } catch (RuntimeException e) {
-                problems.add("invalid-recipient input: threw "
-                        + e.getClass().getSimpleName()
-                        + " — strengthen preconditions (should return a PERMANENT result)");
-            }
-        }
-
-        /**
-         * Rejection must be decisive: the same out-of-contract-for-this-endpoint
-         * input classifies identically on every call, otherwise the caller's
-         * suppress-once semantics (PERMANENT → suppression list) breaks.
-         */
-        private static void checkDeterminism(
-                ChannelAdapter adapter, Message message, List<String> problems) {
-            try {
-                DeliveryResult first = adapter.send(message);
-                DeliveryResult second = adapter.send(message);
-                if (first != null && second != null) {
-                    boolean firstPermanent = first.accepted() ? false : first.failure() == FailureKind.PERMANENT;
-                    boolean secondPermanent = second.accepted() ? false : second.failure() == FailureKind.PERMANENT;
+        private static void checkDecisiveness(ChannelAdapter adapter, List<String> problems) {
+            for (Message probe : PROBES) {
+                try {
+                    DeliveryResult first = adapter.send(probe);
+                    if (first == null) continue;
+                    DeliveryResult second = adapter.send(probe);
+                    if (second == null) continue;
+                    boolean firstPermanent = !first.accepted() && first.failure() == FailureKind.PERMANENT;
+                    boolean secondPermanent = !second.accepted() && second.failure() == FailureKind.PERMANENT;
                     if (firstPermanent != secondPermanent) {
-                        problems.add("classification not decisive: PERMANENT="
-                                + firstPermanent + " then PERMANENT=" + secondPermanent);
+                        problems.add("classification not decisive for recipient '"
+                                + probe.recipient() + "': PERMANENT=" + firstPermanent
+                                + " then PERMANENT=" + secondPermanent);
                     }
+                } catch (RuntimeException e) {
+                    // already reported by checkSendResult
                 }
-            } catch (TransientProviderError e) {
-                // permitted
             }
         }
     }
